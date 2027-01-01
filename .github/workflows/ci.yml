@@ -1,0 +1,77 @@
+name: Checks and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Verify modules and Go code
+        run: |
+          go mod verify
+          go mod tidy -diff
+          test -z "$(gofmt -l cmd internal)"
+          go vet ./...
+          go test -race ./...
+      - name: Verify Bash and download checks
+        run: |
+          shellcheck install.sh scripts/*.sh internal/engine/actions.sh
+          bash scripts/test-installer.sh
+      - name: Cross-compile Linux binaries
+        run: |
+          version=dev
+          if [[ $GITHUB_REF_TYPE == tag ]]; then version=$GITHUB_REF_NAME; fi
+          bash scripts/build.sh "$version"
+          dist/centos-init-linux-amd64 --version | grep -F "$GITHUB_SHA"
+          python3 scripts/test-terminal.py dist/centos-init-linux-amd64 --dry-run
+      - name: Check the interactive entry on CentOS Stream 10
+        run: |
+          image=quay.io/centos/centos:stream10
+          docker pull "$image"
+          python3 scripts/test-terminal.py docker run --rm -it --network none \
+            -v "$PWD/dist:/dist:ro" "$image" /dist/centos-init-linux-amd64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: centos-init-linux
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: check
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: centos-init-linux
+          path: dist
+      - name: Verify and publish binaries with SHA-256 checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "CentOS Init $GITHUB_REF_NAME" --notes-from-tag \
+            centos-init-linux-{amd64,arm64,ppc64le,s390x} install.sh SHA256SUMS
